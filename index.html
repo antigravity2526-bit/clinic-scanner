@@ -456,6 +456,10 @@
     };
     ws.onmessage = function (e) {
       let m; try { m = JSON.parse(e.data); } catch (_) { return; }
+      if (m.event === 'broadcast' && m.payload && m.payload.event === 'ack') {
+        onAppAck(m.payload.payload && m.payload.payload.barcode);
+        return;
+      }
       if (m.event !== 'phx_reply') return;
       if (m.ref === joinRef) { wsJoined = !!(m.payload && m.payload.status === 'ok'); return; }
       const p = pendingAcks[m.ref];
@@ -469,7 +473,27 @@
     ws.onerror = function () { try { ws.close(); } catch (_) {} };
   }
 
+  // The app answers every barcode it receives with an `ack`. If it doesn't
+  // answer within a few seconds, say so — instead of looking like it worked.
+  const waitingForApp = {};
+  function expectAppAck(code) {
+    if (!(ws && wsJoined && ws.readyState === 1)) return; // can't hear answers without the socket
+    clearTimeout(waitingForApp[code]);
+    waitingForApp[code] = setTimeout(function () {
+      delete waitingForApp[code];
+      setLiveStatus('⚠️ لم يصل للتطبيق: ' + code +
+        '<br><small>تأكد أن التطبيق مفتوح على شاشة فيها المسح، ثم امسح رمز QR من جديد.</small>', 'err');
+    }, 4000);
+  }
+  function onAppAck(code) {
+    if (!code || !(code in waitingForApp)) return;
+    clearTimeout(waitingForApp[code]);
+    delete waitingForApp[code];
+    setLiveStatus('✅ وصل للتطبيق (' + scannedCount + '): ' + code + ' — استمر بالمسح', 'ok');
+  }
+
   async function deliver(code) {
+    expectAppAck(code);
     if (socketTrusted && ws && wsJoined && ws.readyState === 1) {
       const ref = String(++wsRef);
       pendingAcks[ref] = {
