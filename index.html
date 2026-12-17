@@ -304,15 +304,36 @@
       setLiveStatus('📷 وجّه الكاميرا نحو الباركود — سيُسجَّل تلقائياً', 'idle');
       watchForBlackCamera(simple);
     } catch (err) {
-      if (!simple) { startLiveScanner(true); return; }
+      if (!simple) {
+        await releaseCamera();
+        startLiveScanner(true);
+        return;
+      }
       // Show the browser's own reason too, so the real cause can be found.
       const reason = (err && (err.name || err.message)) ? String(err.name || '') + ' ' + String(err.message || err) : String(err);
+      if (/NotReadable|TrackStart|Could not start video/i.test(reason)) {
+        showPhotoFallback('الكاميرا مشغولة بتبويب أو تطبيق آخر. أغلق كل تبويبات المتصفح الأخرى وأي تطبيق يستخدم الكاميرا، ' +
+          'ثم أعد تحميل هذه الصفحة. يمكنك الآن استخدام زر التصوير أدناه.' +
+          '<br><small dir="ltr" style="display:block;margin-top:6px;opacity:.8">' + reason.replace(/</g, '&lt;').slice(0, 200) + '</small>');
+        return;
+      }
       showPhotoFallback(
         'تعذّر تشغيل الكاميرا المباشرة (لم تُمنح صلاحية الكاميرا، أو الكاميرا مستخدمة في تطبيق أو تبويب آخر، ' +
         'أو الصفحة تعمل عبر HTTP). تم التحويل لوضع التصوير كبديل يعمل بشكل مضمون.' +
         '<br><small dir="ltr" style="display:block;margin-top:6px;opacity:.8">' + reason.replace(/</g, '&lt;').slice(0, 200) + '</small>'
       );
     }
+  }
+
+  // Stop and throw away the scanner so the camera is really free, then give
+  // the phone a moment before opening it again.
+  async function releaseCamera() {
+    if (html5QrCode) {
+      try { if (html5QrCode.isScanning) await html5QrCode.stop(); } catch (_) {}
+      try { html5QrCode.clear(); } catch (_) {}
+    }
+    html5QrCode = null;
+    await new Promise(function (r) { setTimeout(r, 600); });
   }
 
   // A camera that "started" but shows only black: try again with simpler
@@ -322,7 +343,7 @@
       const v = document.querySelector('#reader video');
       if (v && v.paused) { try { await v.play(); } catch (_) {} }
       if (v && v.videoWidth > 0 && !v.paused) return; // picture is showing
-      try { await html5QrCode.stop(); } catch (_) {}
+      await releaseCamera();
       if (!simple) { startLiveScanner(true); return; }
       setLiveStatus('⚠️ الكاميرا لا تعرض صورة. غالباً هي مستخدمة في تبويب أو تطبيق آخر: ' +
         'أغلقه ثم أعد تحميل هذه الصفحة.', 'err');
