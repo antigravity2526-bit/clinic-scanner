@@ -271,11 +271,19 @@
     });
   }
 
-  async function startLiveScanner() {
+  async function startLiveScanner(simple) {
     if (typeof Html5Qrcode === 'undefined') {
       showPhotoFallback('تعذّر تحميل مكتبة المسح المباشر.');
       return;
     }
+    if (html5QrCode && html5QrCode.isScanning) return;
+    // First try Full HD with continuous focus (sharper bars, faster reads).
+    // Some phones show a black picture or refuse that — then retry with the
+    // phone's default camera settings.
+    const vc = simple
+      ? { facingMode: facing }
+      : { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1080 },
+          advanced: [{ focusMode: 'continuous' }] };
     try {
       if (!html5QrCode) html5QrCode = newScanner('reader');
       await html5QrCode.start(
@@ -287,29 +295,47 @@
             return { width: Math.floor(w * 0.86),
                      height: Math.floor(Math.min(h * 0.55, w * 0.42)) };
           },
-          videoConstraints: {
-            facingMode: facing,
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
-            advanced: [{ focusMode: 'continuous' }]
-          }
+          videoConstraints: vc
         },
         onScanSuccess,
         function () { /* per-frame no-match — ignore, keep scanning */ }
       );
-      try {
-        await html5QrCode.applyVideoConstraints({ advanced: [{ focusMode: 'continuous' }] });
-      } catch (_) {}
       setupCameraButtons();
       setLiveStatus('📷 وجّه الكاميرا نحو الباركود — سيُسجَّل تلقائياً', 'idle');
+      watchForBlackCamera(simple);
     } catch (err) {
+      if (!simple) { startLiveScanner(true); return; }
       showPhotoFallback(
-        'تعذّر تشغيل الكاميرا المباشرة على هذا المتصفح (غالباً لأن الصفحة تعمل عبر HTTP وليس HTTPS، ' +
-        'ومتصفحات الجوال تمنع الوصول المباشر للكاميرا على العناوين غير الآمنة، أو لم تمنح إذن الكاميرا). ' +
-        'تم التحويل تلقائياً لوضع التصوير كبديل يعمل بشكل مضمون.'
+        'تعذّر تشغيل الكاميرا المباشرة (لم تُمنح صلاحية الكاميرا، أو الكاميرا مستخدمة في تطبيق أو تبويب آخر، ' +
+        'أو الصفحة تعمل عبر HTTP). تم التحويل لوضع التصوير كبديل يعمل بشكل مضمون.'
       );
     }
   }
+
+  // A camera that "started" but shows only black: try again with simpler
+  // settings, then explain the usual cause instead of leaving a black box.
+  function watchForBlackCamera(simple) {
+    setTimeout(async function () {
+      const v = document.querySelector('#reader video');
+      if (v && v.paused) { try { await v.play(); } catch (_) {} }
+      if (v && v.videoWidth > 0 && !v.paused) return; // picture is showing
+      try { await html5QrCode.stop(); } catch (_) {}
+      if (!simple) { startLiveScanner(true); return; }
+      setLiveStatus('⚠️ الكاميرا لا تعرض صورة. غالباً هي مستخدمة في تبويب أو تطبيق آخر: ' +
+        'أغلقه ثم أعد تحميل هذه الصفحة.', 'err');
+    }, 3500);
+  }
+
+  // Free the camera when this tab goes to the background (so another tab or
+  // app can use it) and take it back when the tab returns.
+  document.addEventListener('visibilitychange', async function () {
+    if (!html5QrCode) return;
+    if (document.hidden) {
+      if (html5QrCode.isScanning) { try { await html5QrCode.stop(); } catch (_) {} }
+    } else if (document.getElementById('liveMode').style.display !== 'none') {
+      startLiveScanner();
+    }
+  });
 
   async function setupCameraButtons() {
     const tb = document.getElementById('torchBtn');
@@ -357,7 +383,6 @@
   async function sendBarcode(code) {
     const res = await fetch(SB_URL + '/realtime/v1/api/broadcast', {
       method: 'POST',
-      keepalive: true,
       headers: {
         'Content-Type': 'application/json',
         'apikey': SB_KEY,
