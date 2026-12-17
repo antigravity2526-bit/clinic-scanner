@@ -216,7 +216,6 @@
   let lastCode = null;
   let lastCodeTime = 0;
   let scannedCount = 0;
-  const COOLDOWN_MS = 2500;
 
   function checkConfig() {
     const banner = document.getElementById('connBanner');
@@ -227,6 +226,7 @@
     }
     banner.className = 'ok';
     banner.innerHTML = '✅ جاهز للإرسال إلى التطبيق عبر الإنترنت';
+    connectSocket();
     startLiveScanner();
   }
 
@@ -281,7 +281,7 @@
       await html5QrCode.start(
         { facingMode: facing },
         {
-          fps: 15,
+          fps: ('BarcodeDetector' in window) ? 25 : 12,
           disableFlip: true,
           qrbox: function (w, h) {
             return { width: Math.floor(w * 0.86),
@@ -357,6 +357,7 @@
   async function sendBarcode(code) {
     const res = await fetch(SB_URL + '/realtime/v1/api/broadcast', {
       method: 'POST',
+      keepalive: true,
       headers: {
         'Content-Type': 'application/json',
         'apikey': SB_KEY,
@@ -369,18 +370,28 @@
     return res.ok;
   }
 
+  // Works like a store scanner: a code is accepted (beep) the moment it is
+  // seen — no waiting for the network — and is sent in the background. The
+  // same code is accepted again only after it has left the camera briefly,
+  // so a phone on a stand can read item after item as they pass in front.
+  const REARM_MS = 800;
+  let lastSeenTime = 0;
+
   function onScanSuccess(decodedText) {
     if (scanPaused) return;
     const now = Date.now();
-    if (decodedText === lastCode && (now - lastCodeTime) < COOLDOWN_MS) return;
+    const same = decodedText === lastCode;
+    const gap = now - lastSeenTime;
+    lastSeenTime = now;
+    if (same && gap < REARM_MS) return; // still the same item in front of the camera
     lastCode = decodedText;
-    lastCodeTime = now;
-    submitLiveBarcode(decodedText);
+    acceptScan(decodedText);
   }
 
   function beepAndVibrate() {
     try {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      if (!window.__beepCtx) window.__beepCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const ctx = window.__beepCtx;
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.connect(gain);
@@ -388,35 +399,98 @@
       osc.frequency.value = 1150;
       gain.gain.setValueAtTime(0.18, ctx.currentTime);
       osc.start();
-      osc.stop(ctx.currentTime + 0.09);
+      osc.stop(ctx.currentTime + 0.08);
     } catch (_) {}
-    if (navigator.vibrate) navigator.vibrate(60);
+    if (navigator.vibrate) navigator.vibrate(50);
   }
 
-  async function submitLiveBarcode(code) {
-    const valEl = document.getElementById('lastScanVal');
-    const box = document.getElementById('lastScan');
-    valEl.innerText = code;
-    box.style.display = 'block';
-    setLiveStatus('⏳ جاري إرسال: ' + code + ' ...', 'idle');
+  function flashOk() {
+    const scanBox = document.getElementById('scanBox');
+    if (!scanBox) return;
+    scanBox.classList.remove('pulse-ok');
+    void scanBox.offsetWidth; // restart the CSS transition
+    scanBox.classList.add('pulse-ok');
+    setTimeout(function () { scanBox.classList.remove('pulse-ok'); }, 300);
+  }
+
+  function acceptScan(code) {
+    scannedCount++;
+    beepAndVibrate();
+    flashOk();
+    document.getElementById('lastScanVal').innerText = code;
+    document.getElementById('lastScan').style.display = 'block';
+    setLiveStatus('✅ (' + scannedCount + '): ' + code + ' — استمر بالمسح', 'ok');
+    deliver(code).then(function (ok) {
+      if (!ok) setLiveStatus('❌ لم يصل للتطبيق: ' + code + ' — امسحه مرة أخرى', 'err');
+    }).catch(function () {
+      setLiveStatus('❌ لم يصل للتطبيق: ' + code + ' — تحقق من الاتصال', 'err');
+    });
+  }
+
+  // One realtime connection stays open for the whole session, so a scan is a
+  // single small message instead of a new HTTPS request each time. Each
+  // message is acknowledged by the server; if the ack doesn't come back in
+  // time the scan is re-sent over plain HTTPS, so nothing is lost.
+  let ws = null, wsJoined = false, wsRef = 0, joinRef = null, hb = null;
+  let socketTrusted = true;
+  const pendingAcks = {};
+
+  function connectSocket() {
+    if (!socketTrusted) return;
     try {
-      if (await sendBarcode(code)) {
-        scannedCount++;
-        beepAndVibrate();
-        const scanBox = document.getElementById('scanBox');
-        if (scanBox) {
-          scanBox.classList.remove('pulse-ok');
-          void scanBox.offsetWidth;
-          scanBox.classList.add('pulse-ok');
-          setTimeout(function () { scanBox.classList.remove('pulse-ok'); }, 350);
-        }
-        setLiveStatus('✅ تم تسجيل (' + scannedCount + '): ' + code + ' — استمر بالمسح', 'ok');
-      } else {
-        setLiveStatus('❌ فشل إرسال الباركود: ' + code, 'err');
-      }
-    } catch (err) {
-      setLiveStatus('❌ لا يوجد اتصال بالإنترنت.', 'err');
+      ws = new WebSocket(SB_URL.replace(/^http/, 'ws') +
+        '/realtime/v1/websocket?apikey=' + encodeURIComponent(SB_KEY) + '&vsn=1.0.0');
+    } catch (_) { return; }
+    wsJoined = false;
+    ws.onopen = function () {
+      joinRef = String(++wsRef);
+      ws.send(JSON.stringify({
+        topic: 'realtime:' + CHANNEL, event: 'phx_join',
+        payload: { config: { broadcast: { ack: true, self: false }, presence: { key: '' }, private: false } },
+        ref: joinRef, join_ref: joinRef
+      }));
+      clearInterval(hb);
+      hb = setInterval(function () {
+        try { ws.send(JSON.stringify({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: String(++wsRef) })); } catch (_) {}
+      }, 25000);
+    };
+    ws.onmessage = function (e) {
+      let m; try { m = JSON.parse(e.data); } catch (_) { return; }
+      if (m.event !== 'phx_reply') return;
+      if (m.ref === joinRef) { wsJoined = !!(m.payload && m.payload.status === 'ok'); return; }
+      const p = pendingAcks[m.ref];
+      if (p) { clearTimeout(p.timer); delete pendingAcks[m.ref]; }
+    };
+    ws.onclose = function () {
+      wsJoined = false;
+      clearInterval(hb);
+      setTimeout(connectSocket, 1500);
+    };
+    ws.onerror = function () { try { ws.close(); } catch (_) {} };
+  }
+
+  async function deliver(code) {
+    if (socketTrusted && ws && wsJoined && ws.readyState === 1) {
+      const ref = String(++wsRef);
+      pendingAcks[ref] = {
+        code: code,
+        timer: setTimeout(function () {
+          // No ack: stop relying on the socket and send over HTTPS instead.
+          delete pendingAcks[ref];
+          socketTrusted = false;
+          sendBarcode(code).then(function (ok) {
+            if (!ok) setLiveStatus('❌ لم يصل للتطبيق: ' + code + ' — امسحه مرة أخرى', 'err');
+          }).catch(function () {});
+        }, 2500)
+      };
+      ws.send(JSON.stringify({
+        topic: 'realtime:' + CHANNEL, event: 'broadcast',
+        payload: { type: 'broadcast', event: 'barcode', payload: { barcode: code } },
+        ref: ref, join_ref: joinRef
+      }));
+      return true;
     }
+    return sendBarcode(code);
   }
 
   function togglePause() {
