@@ -305,9 +305,12 @@
       watchForBlackCamera(simple);
     } catch (err) {
       if (!simple) { startLiveScanner(true); return; }
+      // Show the browser's own reason too, so the real cause can be found.
+      const reason = (err && (err.name || err.message)) ? String(err.name || '') + ' ' + String(err.message || err) : String(err);
       showPhotoFallback(
         'تعذّر تشغيل الكاميرا المباشرة (لم تُمنح صلاحية الكاميرا، أو الكاميرا مستخدمة في تطبيق أو تبويب آخر، ' +
-        'أو الصفحة تعمل عبر HTTP). تم التحويل لوضع التصوير كبديل يعمل بشكل مضمون.'
+        'أو الصفحة تعمل عبر HTTP). تم التحويل لوضع التصوير كبديل يعمل بشكل مضمون.' +
+        '<br><small dir="ltr" style="display:block;margin-top:6px;opacity:.8">' + reason.replace(/</g, '&lt;').slice(0, 200) + '</small>'
       );
     }
   }
